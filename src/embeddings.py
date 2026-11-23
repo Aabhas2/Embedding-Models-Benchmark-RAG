@@ -1,0 +1,213 @@
+"""
+Embedding pipeline for benchmarking embedding models on BEIR datasets with ChromaDB. 
+
+Handles: 
+- Loading SentenceTransformer models 
+- Tracking model RAM footprint (psutil) 
+- Adding model-specific query and passage prefixes 
+- Batch embedding corpus documents into ChromaDB 
+- Querying ChromaDB for top-K results with latency tracking 
+- Saving output rankings to results/ for Phase 6 evaluation
+"""
+
+from nltk.corpus import reuters
+from datasets.naming import filepattern_for_dataset_split
+from sys import getprofile
+import json 
+import os 
+import time 
+from pathlib import Path 
+from typing import Any, Dict, List 
+
+import chromadb 
+import psutil 
+from sentence_transformers import SentenceTransformer 
+from tqdm import tqdm 
+
+# Model configuration with HuggingFace identifiers and required prefixes 
+MODELS_CONFIG: Dict[str, Dict[str, Any]] = {
+    "MiniLM": {
+        "hf_id": "sentence-transformers/all-MiniLM-L6-v2", 
+        "query_prefix": "", 
+        "doc_prefix": "", 
+        "trust_remote_code": False, 
+    }, 
+    "BGE-small": {
+        "hf_id": "BAAI/bge-small-en-v1.5", 
+        "query_prefix": "Represent this sentence for searching relevant passages: ", 
+        "doc_prefix": "", 
+        "trust_remote_code": False, 
+    }, 
+    "BGE-base": {
+        "hf_id": "BAAI/bge-base-en-v1.5", 
+        "query_prefix": "Represent this sentence for searching relevant passages: ", 
+        "doc_prefix": "", 
+        "trust_remote_code": False, 
+    }, 
+    "E5-small": {
+        "hf_id": "intfloat/e5-small-v2", 
+        "query_prefix": "query: ", 
+        "doc_prefix": "passage: ", 
+        "trust_remote_code": False, 
+    }, 
+    "E5-base": {
+        "hf_id": "intfloat/e5-base-v2", 
+        "query_prefix": "query: ", 
+        "doc_prefix": "passage: ", 
+        "trust_remote_code": False, 
+    }, 
+    "Nomic": {
+        "hf_id": "nomic-ai/nomic-embed-text-v1", 
+        "query_prefix": "search_query: ", 
+        "doc_prefix": "search_document: ", 
+        "trust_remote_code": True, 
+    }, 
+}
+
+def get_process_memory_mb() -> float: 
+    # Returns current process RAM usage in Megabytes. 
+    process = psutil.Process(os.getpid()) 
+    return process.memory_info().rss / (1024*1024) 
+
+def run_embedding_pipeline(
+    model_name: str, 
+    corpus: Dict[str, Dict[str, str]], 
+    queries: Dict[str, str], 
+    top_k: int = 100, 
+    batch_size: int = 64, 
+    output_dir: str = "results", 
+) -> Dict[str, Any]: 
+    """
+    Runs the full embed-index-retrieve pipeline for a single model. 
+
+    Parameters 
+    ---------- 
+    model_name : str 
+        Key from MODELS_CONFIG (e.g., "MiniLM', 'BGE-small) 
+    corpus : dict 
+        {doc_id: {"title": str, "text": str}} 
+    queries : dict 
+        {query_id: query_text} 
+    top_k : int 
+        Number of top documents to retrieve per query (default 100) 
+    batch_size : int 
+        Batch size for document encoding (default 64) 
+    output_dir : str 
+        Directory to save results JSON 
+
+    Returns 
+    -------- 
+    dict containing: 
+        - "model_name": str 
+        - "memory_mb": float (RAM consumed by model) 
+        - "avg_latency_ms": float (average query time in ms) 
+        - "results": {query_id: [doc_id_1, doc_id_2, ...]}
+    """
+    config = MODELS_CONFIG[model_name]
+    print(f"\n{'='*70}")
+    print(f"Starting Pipeline for: {model_name} ({config['hf_id']})") 
+    print(f"\n{'='*70}")
+
+    # 1. Track memory before & after loading model 
+    mem_before = get_process_memory_mb() 
+    model = SentenceTransformer(
+        config["hf_id"], 
+        trust_remote_code=config["trust_remote_code"] 
+    )
+    mem_after = get_process_memory_mb() 
+    model_memory_mb = max(0.0, mem_after - mem_before) 
+    print(f"[Memory] Model RAM footprint: {model_memory_mb:.2f} MB") 
+
+    # 2. Prepare Corpus documents with prefixes 
+    doc_ids = list(corpus.keys()) 
+    prefix = config["doc_prefix"] 
+    # Combine title and text (standard BEIR format), prepending prefix 
+    formatted_docs = [
+        f"{prefix}{corpus[did].get('title', '')} {corpus[did].get('text', '')}".strip()  
+        for did in doc_ids 
+    ]
+
+    # 3. Initialize Ephemeral ChromaDB Client & Collection 
+    chroma_client = chromadb.Client() 
+    # Unique collection name per run 
+    collection_name = f"{model_name.lower().replace('-', '_')}_benchmark" 
+    try: 
+        chroma_client.delete_collection(collection_name) 
+    except Exception: 
+        pass 
+
+    collection = chroma_client.create_collection(
+        name=collection_name, 
+        metadata={"hnsw:space": "cosine"} 
+    )
+
+    # 4. Batch Embed Documents and Add to ChromaDB 
+
+    print(f"[Indexing] Embedding {len(formatted_docs)} documents (batch size {batch_size})...") 
+    for i in tqdm(range(0, len(formatted_docs), batch_size), desc="Indexing Corpus"): 
+        batch_docs = formatted_docs[i : i + batch_size] 
+        batch_ids = doc_ids[i : i + batch_size]
+
+        batch_embeddings = model.encode(
+            batch_docs, 
+            batch_size=batch_size, 
+            show_progress_bar=False, 
+            normalize_embeddings=True, 
+        ).tolist() 
+
+        collection.add(
+            ids=batch_ids, 
+            embeddings=batch_embeddings,
+        )
+
+    # 5. Query Embedding & Retrieval with Latency Tracking 
+    print(f"[Retrieval] Running {len(queries)} queries (retrieving top-{top_k})...") 
+    q_prefix = config["query_prefix"] 
+    results: Dict[str, List[str]] = {} 
+    latencies: List[float] = [] 
+
+    for qid, qtext in tqdm(queries.items(), desc="Evaluating Queries"): 
+        formatted_query = f"{q_prefix}{qtext}" 
+
+        # Measure query latency (embedding + ChromaDB HNSW search) 
+        t_start = time.perf_counter() 
+
+        query_embedding = model.encode(
+            [formatted_query], 
+            show_progress_bar=False, 
+            normalize_embeddings=True, 
+        ).tolist() 
+
+        query_res = collection.query(
+            query_embeddings=query_embedding, 
+            n_results=top_k
+        )
+
+        t_end = time.perf_counter() 
+        latencies.append((t_end - t_start) * 1000) # Convert to milliseconds 
+
+        # query_res["ids"][0] contains the ranked list of doc_ids for this query 
+        retrieved_ids = query_res["ids"][0] if query_res["ids"] else [] 
+        results[qid] = retrieved_ids 
+
+    avg_latency_ms = sum(latencies) / len(latencies) if latencies else 0.0 
+    print(f"[Latency] Average query latency: {avg_latency_ms:.2f} ms") 
+
+    # 6. Save Pipeline Output 
+    output_path = Path(output_dir) 
+    output_path.mkdir(parents=True, exist_ok=True) 
+    file_path = output_path / f"{model_name.lower()}_results.json" 
+
+    payload = {
+        "model_name": model_name, 
+        "hf_id": config["hf_id"], 
+        "memory_mb": round(model_memory_mb, 2), 
+        "avg_latency_ms": round(avg_latency_ms, 2), 
+        "results": results, 
+    }
+
+    with open(file_path, "w", encoding="utf-8") as f: 
+        json.dump(payload, f, indent=2) 
+
+    print(f"[Done] Saved results to: {file_path}") 
+    return payload 
