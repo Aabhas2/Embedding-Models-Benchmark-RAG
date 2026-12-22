@@ -10,6 +10,7 @@ Handles:
 - Saving output rankings to results/ for Phase 6 evaluation
 """
 
+from chromadb.execution.expression import Val
 from nltk.corpus import reuters
 from datasets.naming import filepattern_for_dataset_split
 from sys import getprofile
@@ -21,8 +22,22 @@ from typing import Any, Dict, List
 
 import chromadb 
 import psutil 
+import torch 
+from transformers import PreTrainedModel
 from sentence_transformers import SentenceTransformer 
 from tqdm import tqdm 
+
+def _get_extended_attention_mask(self, attention_mask, input_shape=None, device=None, dtype=None): 
+    if attention_mask.dim() == 3: 
+        extended = attention_mask[:, None, :, :] 
+    elif attention_mask.dim() == 2: 
+        extended = attention_mask[:, None, None, :] 
+    else: 
+        raise ValueError(f"Wrong shape for attention mask: {attention_mask.shape}") 
+    extended = extended.to(dtype=self.dtype) 
+    return (1.0 - extended) * torch.finfo(self.dtype).min 
+
+PreTrainedModel.get_extended_attention_mask = _get_extended_attention_mask 
 
 # Model configuration with HuggingFace identifiers and required prefixes 
 MODELS_CONFIG: Dict[str, Dict[str, Any]] = {
@@ -69,13 +84,19 @@ def get_process_memory_mb() -> float:
     process = psutil.Process(os.getpid()) 
     return process.memory_info().rss / (1024*1024) 
 
+def get_model_size_mb(model: SentenceTransformer) -> float: 
+    # Calculates exact model parameter size in Megabytes from tensor buffers. 
+    param_size = sum(p.numel() * p.element_size() for p in model.parameters()) 
+    buffer_size = sum(b.numel() * b.element_size() for b in model.buffers()) 
+    return (param_size + buffer_size) / (1024 * 1024) 
+
 def run_embedding_pipeline(
     model_name: str, 
     corpus: Dict[str, Dict[str, str]], 
     queries: Dict[str, str], 
     top_k: int = 100, 
     batch_size: int = 64, 
-    output_dir: str = "results", 
+    output_dir: str = "results/scifact", 
 ) -> Dict[str, Any]: 
     """
     Runs the full embed-index-retrieve pipeline for a single model. 
@@ -114,9 +135,14 @@ def run_embedding_pipeline(
         config["hf_id"], 
         trust_remote_code=config["trust_remote_code"] 
     )
+    # Warm up forward pass so PyTorch initializes MPS / buffers 
+    _ = model.encode(["warmup"], show_progress_bar=False) 
     mem_after = get_process_memory_mb() 
-    model_memory_mb = max(0.0, mem_after - mem_before) 
-    print(f"[Memory] Model RAM footprint: {model_memory_mb:.2f} MB") 
+
+    model_param_size_mb = get_model_size_mb(model) 
+    ram_delta_mb = max(0.0, mem_after - mem_before)  
+    print(f"[Model Size] Parameter size: {model_param_size_mb:.2f} MB") 
+    print(f"[Process RAM] RSS increase: {ram_delta_mb:2f} MB")
 
     # 2. Prepare Corpus documents with prefixes 
     doc_ids = list(corpus.keys()) 
@@ -201,7 +227,8 @@ def run_embedding_pipeline(
     payload = {
         "model_name": model_name, 
         "hf_id": config["hf_id"], 
-        "memory_mb": round(model_memory_mb, 2), 
+        "model_size_mb": round(model_param_size_mb, 2), 
+        "ram_delta_mb": round(ram_delta_mb, 2), 
         "avg_latency_ms": round(avg_latency_ms, 2), 
         "results": results, 
     }
