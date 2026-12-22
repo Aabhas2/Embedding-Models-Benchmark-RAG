@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 import chromadb 
 import psutil 
 import torch 
+import numpy as np
 from transformers import PreTrainedModel
 from sentence_transformers import SentenceTransformer 
 from tqdm import tqdm 
@@ -84,6 +85,16 @@ def get_process_memory_mb() -> float:
     process = psutil.Process(os.getpid()) 
     return process.memory_info().rss / (1024*1024) 
 
+def summarize_latency_ms(values: List[float]) -> Dict[str, float]:
+    if not values:
+        raise ValueError("Cannot summarize an empty latency series")
+
+    return {
+        "mean_ms": float(np.mean(values)),
+        "median_ms": float(np.median(values)),
+        "p95_ms": float(np.percentile(values, 95)),
+    }
+
 def get_model_size_mb(model: SentenceTransformer) -> float: 
     # Calculates exact model parameter size in Megabytes from tensor buffers. 
     param_size = sum(p.numel() * p.element_size() for p in model.parameters()) 
@@ -122,6 +133,9 @@ def run_embedding_pipeline(
         - "model_name": str 
         - "memory_mb": float (RAM consumed by model) 
         - "avg_latency_ms": float (average query time in ms) 
+        - "latency_summary_ms": mean, median, and p95 for query encoding,
+          vector search, and total query latency
+        - "query_latencies_ms": per-query encoding, search, and total times
         - "results": {query_id: [doc_id_1, doc_id_2, ...]}
     """
     config = MODELS_CONFIG[model_name]
@@ -187,37 +201,68 @@ def run_embedding_pipeline(
         )
 
     # 5. Query Embedding & Retrieval with Latency Tracking 
-    print(f"[Retrieval] Running {len(queries)} queries (retrieving top-{top_k})...") 
-    q_prefix = config["query_prefix"] 
-    results: Dict[str, List[str]] = {} 
-    latencies: List[float] = [] 
+    if not queries:
+        raise ValueError("Cannot measure latency without queries")
 
-    for qid, qtext in tqdm(queries.items(), desc="Evaluating Queries"): 
-        formatted_query = f"{q_prefix}{qtext}" 
+    q_prefix = config["query_prefix"]
+    warmup_query = f"{q_prefix}{next(iter(queries.values()))}"
+    warmup_embedding = model.encode(
+        [warmup_query],
+        show_progress_bar=False,
+        normalize_embeddings=True,
+    ).tolist()
+    collection.query(query_embeddings=warmup_embedding, n_results=top_k)
 
-        # Measure query latency (embedding + ChromaDB HNSW search) 
-        t_start = time.perf_counter() 
+    results: Dict[str, List[str]] = {}
+    query_latencies_ms: Dict[str, Dict[str, float]] = {}
+    query_encoding_times: List[float] = []
+    vector_search_times: List[float] = []
+    total_latencies: List[float] = []
 
+    for qid, qtext in tqdm(queries.items(), desc="Evaluating Queries"):
+        formatted_query = f"{q_prefix}{qtext}"
+
+        encode_start = time.perf_counter()
         query_embedding = model.encode(
-            [formatted_query], 
-            show_progress_bar=False, 
-            normalize_embeddings=True, 
-        ).tolist() 
+            [formatted_query],
+            show_progress_bar=False,
+            normalize_embeddings=True,
+        ).tolist()
+        query_encoding_ms = (time.perf_counter() - encode_start) * 1000
 
+        search_start = time.perf_counter()
         query_res = collection.query(
-            query_embeddings=query_embedding, 
-            n_results=top_k
+            query_embeddings=query_embedding,
+            n_results=top_k,
         )
+        vector_search_ms = (time.perf_counter() - search_start) * 1000
 
-        t_end = time.perf_counter() 
-        latencies.append((t_end - t_start) * 1000) # Convert to milliseconds 
+        total_ms = query_encoding_ms + vector_search_ms
+        query_encoding_times.append(query_encoding_ms)
+        vector_search_times.append(vector_search_ms)
+        total_latencies.append(total_ms)
 
-        # query_res["ids"][0] contains the ranked list of doc_ids for this query 
-        retrieved_ids = query_res["ids"][0] if query_res["ids"] else [] 
-        results[qid] = retrieved_ids 
+        query_latencies_ms[qid] = {
+            "query_encoding_ms": query_encoding_ms,
+            "vector_search_ms": vector_search_ms,
+            "total_ms": total_ms,
+        }
 
-    avg_latency_ms = sum(latencies) / len(latencies) if latencies else 0.0 
-    print(f"[Latency] Average query latency: {avg_latency_ms:.2f} ms") 
+        retrieved_ids = query_res["ids"][0] if query_res["ids"] else []
+        results[qid] = retrieved_ids
+
+    latency_summary_ms = {
+        "query_encoding": summarize_latency_ms(query_encoding_times),
+        "vector_search": summarize_latency_ms(vector_search_times),
+        "total": summarize_latency_ms(total_latencies),
+    }
+
+    avg_latency_ms = latency_summary_ms["total"]["mean_ms"]
+    print(
+        f"[Latency] Total median: "
+        f"{latency_summary_ms['total']['median_ms']:.2f} ms; "
+        f"p95: {latency_summary_ms['total']['p95_ms']:.2f} ms"
+    )
 
     # 6. Save Pipeline Output 
     output_path = Path(output_dir) 
@@ -230,6 +275,8 @@ def run_embedding_pipeline(
         "model_size_mb": round(model_param_size_mb, 2), 
         "ram_delta_mb": round(ram_delta_mb, 2), 
         "avg_latency_ms": round(avg_latency_ms, 2), 
+        "latency_summary_ms": latency_summary_ms,
+        "query_latencies_ms": query_latencies_ms,
         "results": results, 
     }
 

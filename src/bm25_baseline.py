@@ -1,8 +1,11 @@
 from beir.datasets.data_loader import GenericDataLoader
 from rank_bm25 import BM25Okapi
 import re 
-import json 
+import json
+import time
+import argparse
 from pathlib import Path 
+import numpy as np
 
 def tokenize(text: str) -> list[str]: 
     return re.findall(r"\b\w+\b", text.casefold()) 
@@ -33,18 +36,50 @@ def retrieve(
     )
     return [doc_ids[index] for index in ranked_indices[:top_k]]
 
-def main(): 
+def summarize_latency_ms(values: list[float]) -> dict[str, float]:
+    if not values:
+        raise ValueError("Cannot summarize an empty latency series")
+
+    return {
+        "mean_ms": float(np.mean(values)),
+        "median_ms": float(np.median(values)),
+        "p95_ms": float(np.percentile(values, 95)),
+    }
+
+
+def main(dataset: str = "scifact", latency_run: bool = False) -> None:
     corpus, queries, qrels = GenericDataLoader(
-        data_folder='data/beir/scifact' 
+        data_folder=f'data/beir/{dataset}'
     ).load(split="test") 
 
     doc_ids, bm25 = build_index(corpus) 
     eval_queries = {qid: queries[qid] for qid in qrels if qid in queries}
 
-    results = {
-        qid: retrieve(query, doc_ids, bm25, top_k=100) 
-        for qid, query in eval_queries.items()
+    if not eval_queries:
+        raise ValueError("Cannot measure latency without queries")
+
+    first_query = next(iter(eval_queries.values()))
+    retrieve(first_query, doc_ids, bm25, top_k=100)
+
+    results = {}
+    query_latencies_ms = {}
+    latencies_ms = []
+    for qid, query in eval_queries.items():
+        start = time.perf_counter()
+        results[qid] = retrieve(query, doc_ids, bm25, top_k=100)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        query_latencies_ms[qid] = elapsed_ms
+        latencies_ms.append(elapsed_ms)
+
+    latency_summary_ms = {
+        "total": summarize_latency_ms(latencies_ms),
     }
+    avg_latency_ms = latency_summary_ms["total"]["mean_ms"]
+    print(
+        f"BM25 query latency - median: "
+        f"{latency_summary_ms['total']['median_ms']:.2f} ms; "
+        f"p95: {latency_summary_ms['total']['p95_ms']:.2f} ms"
+    )
     print(f"Indexed {len(doc_ids)} documents ({type(bm25).__name__})\n")
 
     sample_qid = next(
@@ -80,14 +115,39 @@ def main():
     assert all(len(doc_ids) == len(set(doc_ids)) for doc_ids in results.values()) 
     assert all(doc_id in corpus for ids in results.values() for doc_id in ids) 
 
-    output_path = Path("results/scifact/bm25_results.json")
+    output_dir = Path("results") / dataset
+    if latency_run:
+        output_dir = output_dir / "latency"
+    output_path = output_dir / "bm25_results.json"
     output_path.parent.mkdir(parents=True, exist_ok=True) 
 
     with output_path.open("w", encoding="utf-8") as file: 
-        json.dump({"model_name": "BM25", "results": results}, file, indent=2)
+        json.dump(
+            {
+                "model_name": "BM25",
+                "results": results,
+                "avg_latency_ms": round(avg_latency_ms, 2),
+                "latency_summary_ms": latency_summary_ms,
+                "query_latencies_ms": query_latencies_ms,
+            },
+            file,
+            indent=2,
+        )
 
     print(f"Saved rankings for {len(results)} queries to {output_path}") 
 
 
-if __name__ == "__main__": 
-    main() 
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--dataset",
+        choices=["scifact", "nfcorpus"],
+        default="scifact",
+    )
+    parser.add_argument(
+        "--latency-run",
+        action="store_true",
+        help="Write fresh timing results under results/<dataset>/latency/",
+    )
+    args = parser.parse_args()
+    main(args.dataset, args.latency_run)
